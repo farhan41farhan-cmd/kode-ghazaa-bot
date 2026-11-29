@@ -373,11 +373,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "سلام مدیر عزیز ❤️\n"
             "به پنل مدیریت ربات خوش آمدی.\n\n"
             "📡 وضعیت ربات\n"
-            "🔓 رفع بن کاربر",
+            "🔓 رفع بن کاربر\n"
+            "🔎 پیدا کردن شماره کاربر",
             reply_markup=ReplyKeyboardMarkup(
                 [
                     ["📡 وضعیت ربات"],
                     ["🔓 رفع بن کاربر"],
+                    ["🔎 پیدا کردن شماره کاربر"],
                 ],
                 resize_keyboard=True,
             ),
@@ -405,7 +407,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-# ---------------- وضعیت ربات و رفع بن دستی ----------------
+# ---------------- وضعیت ربات، رفع بن و جست‌وجوی شماره ----------------
 
 async def private_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -420,8 +422,94 @@ async def private_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.id != ADMIN_ID:
         return
 
+    # شروع جست‌وجوی شماره کاربر
+    if message.text == "🔎 پیدا کردن شماره کاربر":
+        context.user_data["waiting_find_phone_id"] = True
+        context.user_data["waiting_unban_id"] = False
+
+        await message.reply_text(
+            "🔎 <b>پیدا کردن شماره کاربر</b>\n\n"
+            "آیدی عددی تلگرام کاربر را ارسال کن:\n\n"
+            "مثال:\n"
+            "<code>123456789</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    # دریافت آیدی و جست‌وجوی شماره
+    if context.user_data.get("waiting_find_phone_id"):
+        try:
+            target_id = int(
+                normalize_digits(message.text.strip())
+            )
+
+            if target_id <= 0:
+                raise ValueError
+
+        except (ValueError, AttributeError):
+            await message.reply_text(
+                "❌ آیدی نامعتبر است.\n"
+                "لطفاً فقط آیدی عددی معتبر ارسال کن."
+            )
+            return
+
+        context.user_data["waiting_find_phone_id"] = False
+
+        record = data["verified"].get(str(target_id))
+
+        if not record and target_id not in PRE_VERIFIED_USER_IDS:
+            await message.reply_text(
+                "❌ کاربری با این آیدی در فهرست احراز هویت پیدا نشد.\n\n"
+                f"🆔 آیدی واردشده: <code>{target_id}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        if not record:
+            record = {}
+
+        phone = record.get("phone", "")
+
+        # اگر شماره داخل verified نبود، از phone_to_user جست‌وجو می‌کنیم.
+        if not phone:
+            for saved_phone, saved_user_id in data["phone_to_user"].items():
+                if str(saved_user_id) == str(target_id):
+                    phone = saved_phone
+                    break
+
+        if not phone:
+            await message.reply_text(
+                "⚠️ کاربر در فهرست احراز هویت وجود دارد، "
+                "اما شماره تماس او در اطلاعات ذخیره‌شده موجود نیست.\n\n"
+                f"🆔 آیدی عددی: <code>{target_id}</code>\n"
+                f"👤 نام: {escape(record.get('name') or 'ثبت نشده')}\n\n"
+                "این کاربر احتمالاً با فهرست ثابت احراز هویت شده "
+                "و شماره تماسش در فایل ربات ذخیره نشده است.",
+                parse_mode="HTML",
+            )
+            return
+
+        phone_text = str(phone)
+
+        if not phone_text.startswith("+"):
+            phone_text = "+" + phone_text
+
+        await message.reply_text(
+            "✅ <b>کاربر پیدا شد.</b>\n\n"
+            f"🆔 آیدی عددی: <code>{target_id}</code>\n"
+            f"📞 شماره تماس: <code>{escape(phone_text)}</code>\n"
+            f"👤 نام: {escape(record.get('name') or 'ثبت نشده')}\n"
+            f"🔗 نام کاربری: @{escape(record.get('username') or 'ندارد')}\n"
+            f"🕒 زمان احراز هویت: "
+            f"{escape(record.get('verified_at') or 'نامشخص')}",
+            parse_mode="HTML",
+        )
+        return
+
+    # شروع رفع بن
     if message.text == "🔓 رفع بن کاربر":
         context.user_data["waiting_unban_id"] = True
+        context.user_data["waiting_find_phone_id"] = False
 
         await message.reply_text(
             "🔓 <b>رفع محرومیت کاربر</b>\n\n"
@@ -432,9 +520,12 @@ async def private_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # دریافت آیدی برای رفع بن
     if context.user_data.get("waiting_unban_id"):
         try:
-            target_id = int(normalize_digits(message.text.strip()))
+            target_id = int(
+                normalize_digits(message.text.strip())
+            )
 
             if target_id <= 0:
                 raise ValueError
@@ -477,6 +568,7 @@ async def private_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # وضعیت اتصال ربات
     if message.text == "📡 وضعیت ربات":
         if BOT_CONNECTION_STATUS == "وصل":
             status = "🟢 وضعیت ربات: وصل است."
@@ -974,7 +1066,6 @@ async def handle_admin_report_decision(query, context):
         except TelegramError:
             pass
 
-        # دکمه رفع بن دقیقاً زیر همان پیام گزارش مدیر
         unban_keyboard = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton(
@@ -1013,7 +1104,6 @@ async def handle_admin_unban(query, context):
         )
         return
 
-    # حذف بن کاربر بدون محدودیت زمانی یا تعدادی
     ban = data["bans"].pop(str(target_id), None)
 
     if not ban:
@@ -1039,7 +1129,6 @@ async def handle_admin_unban(query, context):
             "ارسال پیام رفع بن به کاربر ناموفق بود."
         )
 
-    # حذف دکمه پس از رفع بن
     try:
         await query.edit_message_reply_markup(
             reply_markup=None
@@ -1190,12 +1279,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = query.from_user
     callback = query.data or ""
 
-    # گزارش درخواست
     if callback.startswith("report:"):
         await handle_report(query, context)
         return
 
-    # تأیید یا لغو گزارش توسط کاربر
     if (
         callback.startswith("rconfirm:")
         or callback.startswith("rcancel:")
@@ -1203,7 +1290,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_report_confirmation(query, context)
         return
 
-    # تصمیم مدیر درباره گزارش
     if (
         callback.startswith("adminapprove:")
         or callback.startswith("adminreject:")
@@ -1211,22 +1297,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_admin_report_decision(query, context)
         return
 
-    # رفع بن مستقیم از پیام گزارش مدیر
     if callback.startswith("unban:"):
         await handle_admin_unban(query, context)
         return
 
-    # حذف درخواست
     if callback.startswith("delete:"):
         await handle_delete(query, context)
         return
 
-    # حذف درخواست قبلی
     if callback.startswith("remove:"):
         await handle_remove(query, context)
         return
 
-    # بررسی گزینه‌های پنل
     if callback.startswith("opt:"):
         try:
             _, option_key, target_type = callback.split(":", 2)
@@ -1246,7 +1328,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # بررسی مسدودی
     if is_banned(user.id):
         ban = data["bans"][str(user.id)]
         until = datetime.fromisoformat(ban["until"])
@@ -1461,7 +1542,6 @@ async def midnight_cleanup(app):
 
     data["reminder_message_id"] = None
 
-    # گزارش‌ها و محرومیت‌ها در پاک‌سازی نیمه‌شب حذف نمی‌شوند.
     save_data()
 
 
@@ -1582,7 +1662,6 @@ async def post_init(app):
         "🟡 ربات در حال راه‌اندازی است."
     )
 
-    # عمداً send_panel اجرا نمی‌شود.
     # پنل فعلی و پین‌های گروه دست‌نخورده باقی می‌مانند.
 
     try:
