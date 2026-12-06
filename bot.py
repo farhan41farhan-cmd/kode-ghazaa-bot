@@ -145,7 +145,8 @@ PRE_VERIFIED_USER_IDS = {
     7267585709, 6715039856, 8223225319, 6726907533,
     5389193712, 5049164034, 7383163672, 5478483072,
     8280838859, 6860269366, 1413448837, 5113102930,
-    1060390152, 5932667488, 8941316843,
+    1060390152, 5932667488, 8941316843, 5950051929,
+    8028439541, 8892408285,
 }
 
 
@@ -333,6 +334,7 @@ async def db_load_verified():
 
 async def db_save_verified(uid: int, info: dict):
     if not SUPABASE_URL or not SUPABASE_KEY:
+        logging.warning("ذخیره در Supabase انجام نشد: SUPABASE_URL یا SUPABASE_KEY خالی است.")
         return
 
     payload = {
@@ -356,7 +358,16 @@ async def db_save_verified(uid: int, info: dict):
                 json=payload,
             )
 
-            res.raise_for_status()
+            if res.status_code >= 400:
+                logging.error(
+                    "خطای HTTP %s در ذخیره کاربر %s در Supabase: %s",
+                    res.status_code,
+                    uid,
+                    res.text,
+                )
+                return
+
+        logging.info("کاربر %s با موفقیت در Supabase ذخیره شد.", uid)
 
     except Exception:
         logging.exception("خطا در ذخیره کاربر در Supabase")
@@ -472,7 +483,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not u or not m:
         return
 
-    # ورود برای احراز هویت
     if context.args and context.args[0] == "verify":
 
         if banned(u.id):
@@ -504,7 +514,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=kb,
         )
 
-    # پنل مدیر
     if u.id == ADMIN_ID:
         return await m.reply_text(
             "سلام مدیر عزیز ❤️",
@@ -1355,82 +1364,47 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await safe_answer(q)
 
-    # بررسی احراز هویت
     if not is_verified(u.id):
-
         try:
-            await verify_warning(
-                context,
-                u,
-            )
-
+            await verify_warning(context, u)
         except TelegramError:
-            logging.exception("خطای احراز هویت")
-
+            logging.exception("خطای هشدار احراز هویت")
         return
 
     t = now()
-
     date = t.date().isoformat()
+    k = key(u.id, date)
 
-    k = key(
-        u.id,
-        date,
-    )
-
-    # بررسی محدودیت زمانی
     cd = data["cooldowns"].get(k)
-
     if cd:
-
         try:
             until = datetime.fromisoformat(cd)
-
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=TZ)
             if t < until:
-
-                mins = max(
-                    1,
-                    int(
-                        (until - t).total_seconds() + 59
-                    ) // 60,
-                )
-
+                mins = max(1, int((until - t).total_seconds() + 59) // 60)
                 return await warning(
                     context,
                     f"⏳ لطفاً {mins} دقیقه دیگر صبر کنید.",
                     u.id,
                 )
-
         except (ValueError, TypeError):
             data["cooldowns"].pop(k, None)
 
-    # بررسی درخواست قبلی
     old = data["active"].get(k)
-
     if old:
-
         return await warning(
             context,
-            "⚠️ قبلاً درخواست ثبت کرده‌اید. "
-            "ابتدا درخواست قبلی را حذف کنید.",
+            "⚠️ قبلاً درخواست ثبت کرده‌اید. ابتدا درخواست قبلی را حذف کنید.",
             u.id,
             old,
         )
 
-    # تاریخ شمسی
-    j = jdatetime.date.fromgregorian(
-        date=t.date()
-    )
+    j = jdatetime.date.fromgregorian(date=t.date())
+    date_text = f"{WEEKDAYS[t.weekday()]}، {j.day} {MONTHS[j.month - 1]} {j.year}"
 
-    date_text = (
-        f"{WEEKDAYS[t.weekday()]}، "
-        f"{j.day} {MONTHS[j.month - 1]} {j.year}"
-    )
-
-    # متن درخواست
     text = (
-        f'<a href="tg://user?id={u.id}">'
-        f'{escape(u.full_name)}</a>\n'
+        f'<a href="tg://user?id={u.id}">{escape(u.full_name)}</a>\n'
         f"{OPTIONS[option]}\n"
         "🟢 احراز هویت شده\n\n"
         f"📅 {date_text}\n"
@@ -1464,282 +1438,137 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "date": date,
         "user_id": u.id,
     }
-
-    data["cooldowns"][k] = (
-        t + timedelta(minutes=COOLDOWN)
-    ).isoformat()
-
+    data["cooldowns"][k] = (t + timedelta(minutes=COOLDOWN)).isoformat()
     track(sent.message_id)
-
     save()
 
 
-# ---------------- پاک‌سازی پیام‌های قدیمی ----------------
+# ---------------- زمان‌بندی‌ها و چرخه حیات ----------------
 
 async def cleanup(app):
-
     today = now().date().isoformat()
-
     active = {
         k: v
         for k, v in data["active"].items()
-        if (
-            isinstance(v, dict)
-            and v.get("date", "") >= today
-        )
+        if isinstance(v, dict) and v.get("date", "") >= today
     }
-
-    keep = {
-        v["message_id"]
-        for v in active.values()
-        if v.get("message_id")
-    }
-
+    keep = {v["message_id"] for v in active.values() if v.get("message_id")}
     panel = data.get("panel_message_id")
 
     for mid in list(data["bot_messages"]):
-
         if mid not in keep and mid != panel:
-
             try:
-                await app.bot.delete_message(
-                    GROUP_ID,
-                    mid,
-                )
-
+                await app.bot.delete_message(GROUP_ID, mid)
             except TelegramError:
                 pass
 
     data["active"] = active
-
     data["cooldowns"] = {
         k: v
         for k, v in data["cooldowns"].items()
         if k.rsplit(":", 1)[-1] >= today
     }
-
-    data["bot_messages"] = list(
-        keep | ({panel} if panel else set())
-    )
-
+    data["bot_messages"] = list(keep | ({panel} if panel else set()))
     data["reminder_message_id"] = None
-
     save()
 
 
-# ---------------- اجرای زمان‌بندی‌ها ----------------
-
 async def _loop_task(coro_factory):
-
     try:
-
         while True:
             await coro_factory()
-
     except asyncio.CancelledError:
         pass
 
 
-# ---------------- زمان‌بندی پاک‌سازی ----------------
-
 async def cleanup_scheduler(app):
-
     async def step():
-
-        t = now().replace(
-            hour=14,
-            minute=0,
-            second=0,
-            microsecond=0,
-        )
-
+        t = now().replace(hour=14, minute=0, second=0, microsecond=0)
         if t <= now():
             t += timedelta(days=1)
-
-        await asyncio.sleep(
-            max(
-                1.0,
-                (t - now()).total_seconds(),
-            )
-        )
-
+        await asyncio.sleep(max(1.0, (t - now()).total_seconds()))
         try:
             await cleanup(app)
-
         except Exception:
             logging.exception("خطای پاک‌سازی")
 
     await _loop_task(step)
 
 
-# ---------------- زمان‌بندی یادآوری غذا ----------------
-
 async def reminder_scheduler(app):
-
     async def step():
-
         t = now()
-
-        target = (
-            t + timedelta(
-                days=(2 - t.weekday()) % 7
-            )
-        ).replace(
-            hour=0,
-            minute=1,
-            second=0,
-            microsecond=0,
+        target = (t + timedelta(days=(2 - t.weekday()) % 7)).replace(
+            hour=0, minute=1, second=0, microsecond=0
         )
-
         if target <= t:
             target += timedelta(days=7)
-
-        await asyncio.sleep(
-            max(
-                1.0,
-                (target - t).total_seconds(),
-            )
-        )
-
+        await asyncio.sleep(max(1.0, (target - t).total_seconds()))
         try:
-
             msg = await app.bot.send_message(
                 GROUP_ID,
                 "🍽 کد غذا رزرو کنید یادتون نره 😉",
             )
-
             data["reminder_message_id"] = msg.message_id
-
             track(msg.message_id)
-
             save()
-
         except Exception:
             logging.exception("خطای یادآوری")
 
     await _loop_task(step)
 
 
-# ---------------- بررسی اتصال ربات ----------------
-
 async def connection_monitor(app):
-
     global BOT_STATUS
 
     async def step():
-
         global BOT_STATUS
-
         await asyncio.sleep(30)
-
         try:
-
             await app.bot.get_me()
-
             if BOT_STATUS != "وصل":
-
                 BOT_STATUS = "وصل"
-
-                await notify_admin(
-                    app,
-                    "🟢 ربات وصل شد.",
-                )
-
+                await notify_admin(app, "🟢 ربات وصل شد.")
         except Exception:
-
             logging.exception("خطای اتصال")
-
             if BOT_STATUS != "قطع":
-
                 BOT_STATUS = "قطع"
-
-                await notify_admin(
-                    app,
-                    "🔴 ارتباط ربات با تلگرام قطع شد.",
-                )
+                await notify_admin(app, "🔴 ارتباط ربات با تلگرام قطع شد.")
 
     await _loop_task(step)
 
 
-# ---------------- راه‌اندازی اولیه ----------------
-
 async def post_init(app: Application):
-
     global BOT_STATUS
-
     await db_load_verified()
-
-    await notify_admin(
-        app,
-        "🟡 ربات در حال راه‌اندازی است.",
-    )
-
+    await notify_admin(app, "🟡 ربات در حال راه‌اندازی است.")
     try:
-
         await app.bot.get_me()
-
         BOT_STATUS = "وصل"
-
-        await notify_admin(
-            app,
-            "🟢 ربات وصل شد.",
-        )
-
+        await notify_admin(app, "🟢 ربات وصل شد.")
     except Exception:
-
         BOT_STATUS = "قطع"
-
-        logging.exception(
-            "اتصال اولیه ناموفق بود."
-        )
+        logging.exception("اتصال اولیه ناموفق بود.")
 
     TASKS.clear()
+    TASKS.extend([
+        app.create_task(cleanup_scheduler(app)),
+        app.create_task(reminder_scheduler(app)),
+        app.create_task(connection_monitor(app)),
+    ])
 
-    TASKS.extend(
-        [
-            app.create_task(
-                cleanup_scheduler(app)
-            ),
-            app.create_task(
-                reminder_scheduler(app)
-            ),
-            app.create_task(
-                connection_monitor(app)
-            ),
-        ]
-    )
-
-
-# ---------------- خاموش شدن ربات ----------------
 
 async def post_shutdown(app: Application):
-
     for task in TASKS:
-
         if not task.done():
             task.cancel()
-
     if TASKS:
-
-        await asyncio.gather(
-            *TASKS,
-            return_exceptions=True,
-        )
-
+        await asyncio.gather(*TASKS, return_exceptions=True)
     TASKS.clear()
 
 
-# ---------------- اجرای اصلی ----------------
-
 def main():
-
-    # اجرای وب‌سرور
-    threading.Thread(
-        target=web_server,
-        daemon=True,
-    ).start()
-
-    # ساخت ربات
+    threading.Thread(target=web_server, daemon=True).start()
     app = (
         Application.builder()
         .token(TOKEN)
@@ -1747,42 +1576,16 @@ def main():
         .post_shutdown(post_shutdown)
         .build()
     )
-
-    # دستورات
-    app.add_handler(
-        CommandHandler(
-            "start",
-            start,
-        )
-    )
-
-    # دریافت شماره تماس
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.CONTACT, receive_contact))
     app.add_handler(
         MessageHandler(
-            filters.CONTACT,
-            receive_contact,
-        )
-    )
-
-    # پیام‌های خصوصی مدیر
-    app.add_handler(
-        MessageHandler(
-            filters.ChatType.PRIVATE
-            & filters.TEXT
-            & ~filters.COMMAND,
+            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
             private_status,
         )
     )
-
-    # دکمه‌های ربات
-    app.add_handler(
-        CallbackQueryHandler(button)
-    )
-
-    # اجرای ربات
-    app.run_polling(
-        drop_pending_updates=True
-    )
+    app.add_handler(CallbackQueryHandler(button))
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
